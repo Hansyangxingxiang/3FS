@@ -57,14 +57,23 @@ impl Engine {
 
         if !uncommitted_chunks.is_empty() {
             // resume writing chunks in memory.
-            for (chunk_id, meta, _) in &uncommitted_chunks {
+            for pending in &uncommitted_chunks {
+                let chunk_id = &pending.chunk_id;
+                let meta = &pending.meta;
                 let old_chunk = engine.get(chunk_id)?;
 
                 let prefix: Bytes = chunk_id[..engine.prefix_len].into();
                 let mut writing_list = engine.writing_list.entry(prefix).or_default();
                 let allocator = engine.allocators.select_by_pos(meta.pos)?;
                 let chunk = allocator.reference(meta.clone(), old_chunk.is_none());
-                writing_list.insert(chunk_id.clone(), WritingHolder { chunk, abort: true });
+                writing_list.insert(
+                    chunk_id.clone(),
+                    WritingHolder {
+                        chunk,
+                        abort: true,
+                        is_remove: pending.is_remove,
+                    },
+                );
             }
             meta_store.vacate_uncommitted_positions(uncommitted_chunks)?;
         }
@@ -237,8 +246,13 @@ impl Engine {
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
         match entry.get() {
             Some(chunk) if Arc::ptr_eq(chunk, &old_chunk) => {
-                self.meta_store
-                    .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), true)?;
+                self.meta_store.move_chunk(
+                    chunk_id,
+                    old_chunk.meta(),
+                    new_chunk.meta(),
+                    false,
+                    true,
+                )?;
                 let new_chunk = Arc::new(new_chunk);
                 entry.insert(new_chunk.clone());
                 Ok(Some(new_chunk))
@@ -297,6 +311,15 @@ impl Engine {
             return Err(Error::InvalidArg(format!(
                 "chunk id {:?} is too short for prefix {}",
                 chunk_id, self.prefix_len
+            )));
+        }
+        if req.is_syncing && req.offset != 0 {
+            // A syncing write replaces the whole chunk: the caller-provided
+            // checksum covers the full payload, and copy_on_write persists it
+            // without reading the bytes before `offset`.
+            return Err(Error::InvalidArg(format!(
+                "chunk id {:?} syncing chunk must start from offset 0",
+                chunk_id
             )));
         }
 
@@ -383,11 +406,12 @@ impl Engine {
         }
 
         // 4. do update.
+        // A shrink needs a new slot so a later append cannot overwrite a pinned version.
         let mut new_chunk = match old_chunk {
             Some(old_chunk) if req.is_remove => old_chunk.as_ref().clone(),
             Some(old_chunk)
                 if req.is_syncing
-                    || (req.length > 0 && req.offset < old_chunk.meta().len)
+                    || ((req.is_truncate || req.length > 0) && req.offset < old_chunk.meta().len)
                     || req.offset + req.length > old_chunk.capacity() =>
             {
                 old_chunk.copy_on_write(
@@ -395,6 +419,7 @@ impl Engine {
                     req.offset,
                     req.checksum,
                     req.is_syncing,
+                    req.is_truncate,
                     self.allow_to_allocate.load(Ordering::Acquire),
                     &self.allocators,
                     &self.metrics,
@@ -440,33 +465,38 @@ impl Engine {
 
         let prefix: Bytes = chunk_id[..self.prefix_len].into();
         let mut writing_list = self.writing_list.entry(prefix).or_default();
-        match writing_list.entry(chunk_id.into()) {
-            std::collections::hash_map::Entry::Occupied(mut occupied_entry)
-                if occupied_entry.get().abort =>
-            {
-                occupied_entry.insert(WritingHolder {
-                    chunk: new_chunk.clone(),
-                    abort: false,
-                });
-            }
-            std::collections::hash_map::Entry::Occupied(occupied_entry) => {
+        let entry = writing_list.entry(chunk_id.into());
+        let replaces_remove = if let std::collections::hash_map::Entry::Occupied(entry) = &entry {
+            let holder = entry.get();
+            if !holder.abort {
                 return Err(Error::InvalidArg(format!(
                     "chunk {:?} is in writing ({:?})",
                     chunk_id,
-                    occupied_entry.get().chunk.meta(),
+                    holder.chunk.meta(),
                 )));
             }
-            std::collections::hash_map::Entry::Vacant(vacant_entry) => {
-                vacant_entry.insert(WritingHolder {
-                    chunk: new_chunk.clone(),
-                    abort: false,
-                });
-            }
+            holder.is_remove
+        } else {
+            false
+        };
+
+        // Publish changes to remove intent only after the journal put succeeds.
+        let persist_before_publish = req.is_remove || replaces_remove;
+        if persist_before_publish {
+            self.meta_store
+                .persist_writing_chunk(chunk_id, new_chunk.meta(), req.is_remove)?;
         }
+        entry.insert_entry(WritingHolder {
+            chunk: new_chunk.clone(),
+            abort: false,
+            is_remove: req.is_remove,
+        });
         drop(writing_list);
 
-        self.meta_store
-            .persist_writing_chunk(chunk_id, new_chunk.meta())?;
+        if !persist_before_publish {
+            self.meta_store
+                .persist_writing_chunk(chunk_id, new_chunk.meta(), false)?;
+        }
 
         Ok(WritingChunk {
             chunk_id: chunk_id.into(),
@@ -502,8 +532,13 @@ impl Engine {
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
         match self.get_with_entry(chunk_id, &mut entry)? {
             Some(old_chunk) => {
-                self.meta_store
-                    .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), sync)?;
+                self.meta_store.move_chunk(
+                    chunk_id,
+                    old_chunk.meta(),
+                    new_chunk.meta(),
+                    true,
+                    sync,
+                )?;
             }
             None => {
                 self.meta_store
@@ -546,7 +581,7 @@ impl Engine {
                     )?,
                     None => self
                         .meta_store
-                        .remove_writing_chunk(&chunk.chunk_id, sync)?,
+                        .remove_writing_chunk_mut(&chunk.chunk_id, &mut write_batch),
                 }
             } else {
                 match entries.get_mut(&chunk.chunk_id).unwrap().get() {
@@ -554,6 +589,7 @@ impl Engine {
                         &chunk.chunk_id,
                         old_chunk.meta(),
                         chunk.meta(),
+                        true,
                         &mut write_batch,
                     )?,
                     None => self.meta_store.add_chunk_mut(
@@ -607,7 +643,7 @@ impl Engine {
                 chunk,
                 list: self.writing_list.clone(),
                 prefix_len: self.prefix_len as _,
-                is_remove: false,
+                is_remove: holder.is_remove,
                 commit_succ: false,
             });
             uncommitted_chunks.push((chunk_id.clone(), holder.chunk.meta().clone()));
@@ -1271,6 +1307,223 @@ mod tests {
     }
 
     #[test]
+    fn test_engine_truncate_shrink_preserves_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let cases = [
+            (8192, 4096usize),
+            (5000, 100),
+            (12, 4),
+            (12, 0),
+            (usize::from(CHUNK_SIZE_SMALL) + 1, 4097),
+        ];
+        for (old_len, new_len) in cases {
+            let chunk_id = &new_len.to_le_bytes();
+            let original = vec![0xa5; old_len];
+            engine
+                .write(chunk_id, &original, 0, crc32c::crc32c(&original))
+                .unwrap();
+            let v1 = engine.get(chunk_id).unwrap().unwrap();
+
+            let v2 = engine.truncate(chunk_id, new_len as u32).unwrap();
+            assert_chunk_data(&v1, &original);
+            let aligned_len = new_len.next_multiple_of(ALIGN_SIZE.into());
+            let mut truncated = vec![0; aligned_len];
+            v2.pread(&mut truncated, 0).unwrap();
+
+            let appended = b"append";
+            let v3 = engine
+                .write(chunk_id, appended, new_len as u32, crc32c::crc32c(appended))
+                .unwrap();
+            assert_chunk_data(&v1, &original);
+            assert_chunk_data(&v2, &original[..new_len]);
+            assert_eq!(&truncated[..new_len], &original[..new_len]);
+            assert!(truncated[new_len..].iter().all(|&byte| byte == 0));
+            assert_ne!(v2.meta().pos, v1.meta().pos);
+            assert_eq!(v2.capacity(), u32::from(CHUNK_SIZE_SMALL));
+
+            let mut expected = original[..new_len].to_vec();
+            expected.extend_from_slice(appended);
+            assert_chunk_data(&v3, &expected);
+        }
+    }
+
+    #[test]
+    fn test_engine_truncate_extend_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for (old_len, new_len) in [(4096, 8192usize), (12, 100)] {
+            let chunk_id = &new_len.to_le_bytes();
+            let mut expected = vec![0xa5; old_len];
+            let v1 = engine
+                .write(chunk_id, &expected, 0, crc32c::crc32c(&expected))
+                .unwrap();
+
+            let v2 = engine.truncate(chunk_id, new_len as u32).unwrap();
+            assert_eq!(v1.meta().pos, v2.meta().pos);
+            assert_chunk_data(&v1, &expected);
+            expected.resize(new_len, 0);
+            assert_chunk_data(&v2, &expected);
+        }
+    }
+
+    #[track_caller]
+    fn assert_chunk_data(chunk: &Chunk, expected: &[u8]) {
+        assert_eq!(chunk.meta().len as usize, expected.len());
+        let mut actual = vec![0; expected.len()];
+        chunk.pread(&mut actual, 0).unwrap();
+        assert_eq!(actual.as_slice(), expected);
+        assert_eq!(chunk.meta().checksum, crc32c::crc32c(&actual));
+    }
+
+    /// Overwrite the whole on-disk slot of `chunk` behind the engine's back.
+    fn corrupt_chunk_slot(chunk: &Chunk) {
+        let mut buf = create_aligned_buf(CHUNK_SIZE_SMALL);
+        buf.fill(0xAA);
+        let FdAndOffset { fd, offset } = chunk.fd_and_offset();
+        let written = unsafe {
+            libc::pwrite(
+                fd,
+                buf.as_ptr() as *const libc::c_void,
+                buf.len(),
+                offset as libc::off_t,
+            )
+        };
+        assert_eq!(
+            written as usize,
+            buf.len(),
+            "failed to corrupt chunk slot: {:?}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[test]
+    fn test_engine_copy_on_write_detects_corrupted_old_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let chunk_id = b"cow-corrupt";
+        let data = vec![0xA5u8; 4096];
+        let checksum = crc32c::crc32c(&data);
+        engine.write(chunk_id, &data, 0, checksum).unwrap();
+
+        let chunk = engine.get(chunk_id).unwrap().unwrap();
+        corrupt_chunk_slot(&chunk);
+
+        // A partial overwrite merges the old chunk data into a replacement.
+        // It must fail instead of silently persisting the corrupted bytes.
+        let new_data = b"overwrite";
+        let mut req = UpdateReq {
+            length: new_data.len() as _,
+            offset: 0,
+            data: new_data.as_ptr() as _,
+            checksum: crc32c::crc32c(new_data),
+            ..Default::default()
+        };
+        let err = engine.update_chunk(chunk_id, &mut req).unwrap_err();
+        assert!(
+            matches!(err, Error::ChecksumMismatch(_)),
+            "expected ChecksumMismatch, got {err:?}"
+        );
+
+        // The committed metadata must stay untouched after the rejected write.
+        let meta = engine.get(chunk_id).unwrap().unwrap().meta().clone();
+        assert_eq!(meta.len as usize, data.len());
+        assert_eq!(meta.checksum, checksum);
+    }
+
+    #[test]
+    fn test_engine_truncate_detects_corrupted_old_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let chunk_id = b"truncate-corrupt";
+        let data = vec![0x5Au8; 8192];
+        let checksum = crc32c::crc32c(&data);
+        engine.write(chunk_id, &data, 0, checksum).unwrap();
+
+        let chunk = engine.get(chunk_id).unwrap().unwrap();
+        corrupt_chunk_slot(&chunk);
+
+        // Shrinking truncate also copies old chunk bytes into a new slot; it
+        // must verify the stored checksum before doing so.
+        let err = engine.truncate(chunk_id, 5000).unwrap_err();
+        assert!(
+            matches!(err, Error::ChecksumMismatch(_)),
+            "expected ChecksumMismatch, got {err:?}"
+        );
+
+        let meta = engine.get(chunk_id).unwrap().unwrap().meta().clone();
+        assert_eq!(meta.len as usize, data.len());
+        assert_eq!(meta.checksum, checksum);
+    }
+
+    #[test]
+    fn test_engine_rejects_syncing_write_with_nonzero_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let chunk_id = b"syncing-offset";
+        let data = b"hi!";
+        let mut req = UpdateReq {
+            is_syncing: true,
+            offset: 1,
+            length: data.len() as _,
+            data: data.as_ptr() as _,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let err = engine.update_chunk(chunk_id, &mut req).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArg(_)),
+            "syncing writes must start at offset 0, got {err:?}"
+        );
+
+        // Offset 0 remains supported for syncing writes.
+        let mut req = UpdateReq {
+            is_syncing: true,
+            offset: 0,
+            length: data.len() as _,
+            data: data.as_ptr() as _,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let chunk = engine.update_chunk(chunk_id, &mut req).unwrap();
+        engine.commit_chunk(chunk, false).unwrap();
+        let chunk = engine.get(chunk_id).unwrap().unwrap();
+        let mut buf = vec![0u8; data.len()];
+        chunk.pread(&mut buf, 0).unwrap();
+        assert_eq!(buf.as_slice(), data);
+    }
+
+    #[test]
     fn test_engine_checksum() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -1668,6 +1921,93 @@ mod tests {
         assert_eq!(chunk.meta().len as usize, bytes.len() * 2);
     }
 
+    fn check_uncommitted_remove_recovery(reopen: bool) {
+        use derse::Serialize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            prefix_len: 1,
+        };
+        let engine = Engine::open(&config).unwrap();
+        config.create = false;
+
+        let existing: &[u8] = b"p/existing";
+        let missing: &[u8] = b"p/missing";
+        let empty_write: &[u8] = b"p/empty";
+        let data = b"kept until commit";
+        engine
+            .write(existing, data, 0, crc32c::crc32c(data))
+            .unwrap();
+
+        for id in [existing, missing, empty_write] {
+            let mut req = UpdateReq {
+                is_remove: true,
+                update_ver: 2,
+                ..Default::default()
+            };
+            drop(engine.update_chunk(id, &mut req).unwrap());
+        }
+
+        // A retry can replace an aborted removal with an ordinary zero-length write.
+        let chunk = engine
+            .update_chunk(empty_write, &mut UpdateReq::default())
+            .unwrap();
+        {
+            let legacy_bytes: derse::DownwardBytes = chunk.meta().serialize().unwrap();
+            let key = MetaKey::writing_chunk_key(empty_write);
+            let mut journal = engine.meta_store.iterator();
+            journal.seek(&key).unwrap();
+            assert_eq!(journal.key(), Some(key.as_ref()));
+            assert_eq!(journal.value(), Some(legacy_bytes.as_slice()));
+        }
+        drop(chunk);
+
+        let engine = if reopen {
+            drop(engine);
+            Engine::open(&config).unwrap()
+        } else {
+            engine
+        };
+        assert_eq!(engine.get(existing).unwrap().unwrap().meta().chunk_ver, 1);
+        assert!(engine.get(missing).unwrap().is_none());
+        assert!(engine.get(empty_write).unwrap().is_none());
+        assert_eq!(engine.query_uncommitted_chunks(b"p").unwrap().len(), 3);
+
+        let recovered = engine.handle_uncommitted_chunks(b"p", 7).unwrap();
+        assert_eq!(recovered.len(), 3);
+        assert!(recovered.iter().all(|(_, meta)| meta.chain_ver == 7));
+        assert!(engine.get(existing).unwrap().is_none());
+        assert!(engine.get(missing).unwrap().is_none());
+        assert!(engine.query_uncommitted_chunks(b"p").unwrap().is_empty());
+        assert_eq!(engine.used_size().position_count, 1);
+        drop(engine);
+
+        let engine = Engine::open(&config).unwrap();
+        assert!(engine.handle_uncommitted_chunks(b"p", 8).unwrap().is_empty());
+        let chunks = engine.query_chunks(b"p", b"p", u64::MAX).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0.as_slice(), empty_write);
+        assert_eq!(chunks[0].1.len, 0);
+        assert_eq!(chunks[0].1.chain_ver, 7);
+        assert!(!chunks[0].1.uncommitted);
+        assert_eq!(
+            engine.meta_store.query_used_size(b"p").unwrap(),
+            u64::from(CHUNK_SIZE_SMALL)
+        );
+    }
+
+    #[test]
+    fn test_engine_recovers_aborted_uncommitted_removes() {
+        check_uncommitted_remove_recovery(false);
+    }
+
+    #[test]
+    fn test_engine_recovers_uncommitted_removes_after_reopen() {
+        check_uncommitted_remove_recovery(true);
+    }
+
     #[test]
     fn test_engine_concurrent_update_and_get() {
         let dir = tempfile::tempdir().unwrap();
@@ -1701,5 +2041,391 @@ mod tests {
 
         let _ = get_thread.join().unwrap();
         let _ = commit_thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_move_chunk_preserves_etag() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let chunk_id = b"etag-relocation";
+        let data = b"etag payload";
+        let mut req = UpdateReq {
+            length: data.len() as _,
+            data: data.as_ptr() as _,
+            checksum: crc32c::crc32c(data),
+            desired_tag: b"my-client-tag",
+            ..Default::default()
+        };
+        let writing = engine.update_chunk(chunk_id, &mut req).unwrap();
+        engine.commit_chunk(writing, false).unwrap();
+        assert_eq!(
+            engine
+                .get(chunk_id)
+                .unwrap()
+                .unwrap()
+                .meta()
+                .etag
+                .as_slice(),
+            b"my-client-tag".as_slice()
+        );
+
+        // Compaction relocation copies the chunk into a new slot; it must not
+        // drop the client-visible etag, otherwise CAS writers would fail.
+        let moved = engine.move_chunk(chunk_id).unwrap().unwrap();
+        assert_eq!(
+            moved.meta().etag.as_slice(),
+            b"my-client-tag".as_slice(),
+            "compaction relocation must preserve the client-visible etag"
+        );
+        assert_eq!(
+            engine
+                .get(chunk_id)
+                .unwrap()
+                .unwrap()
+                .meta()
+                .etag
+                .as_slice(),
+            b"my-client-tag".as_slice()
+        );
+    }
+
+    #[test]
+    fn test_move_chunk_preserves_pending_writing_chunk_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        };
+        let engine = Engine::open(&config).unwrap();
+
+        // Case 1: in-place append (v2.pos == v1.pos) followed by compaction move_chunk + crash.
+        let chunk_id = b"chunk01";
+        let v1_bytes = b"hello world!";
+        let mut req1 = UpdateReq {
+            length: v1_bytes.len() as _,
+            data: v1_bytes.as_ptr() as _,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let v1 = engine.update(chunk_id, &mut req1).unwrap();
+        assert_eq!(v1.meta().len as usize, v1_bytes.len());
+
+        let v2_bytes = b"second-write-payload!";
+        let mut req2 = UpdateReq {
+            length: v2_bytes.len() as _,
+            data: v2_bytes.as_ptr() as _,
+            offset: v1_bytes.len() as _,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let v2_writing = engine.update_chunk(chunk_id, &mut req2).unwrap();
+        let expected_v2_payload = [v1_bytes.as_slice(), v2_bytes.as_slice()].concat();
+        assert_eq!(v2_writing.meta().pos, v1.meta().pos);
+        assert_eq!(v2_writing.meta().len as usize, expected_v2_payload.len());
+
+        // Background compaction relocates committed v1 while v2 is still staged/uncommitted.
+        let moved = engine.move_chunk(chunk_id).unwrap();
+        assert!(moved.is_some());
+        assert_eq!(moved.unwrap().meta().len as usize, v1_bytes.len());
+
+        // Timestamp index must remain intact after compaction relocation.
+        let by_ts = engine
+            .query_chunks_by_timestamp(&[], 0, u64::MAX, 100)
+            .unwrap();
+        assert!(by_ts.iter().any(|(id, _)| id.as_ref() == chunk_id));
+
+        // Case 2: COW overwrite (v2.pos != v1.pos) followed by compaction move_chunk + crash.
+        let cow_chunk_id = b"chunk02";
+        let cow_v1 = b"initial-cow-v1";
+        let mut cow_req1 = UpdateReq {
+            length: cow_v1.len() as _,
+            data: cow_v1.as_ptr() as _,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let cow_c1 = engine.update(cow_chunk_id, &mut cow_req1).unwrap();
+
+        let cow_v2 = b"overwritten-cow-v2-data!";
+        let mut cow_req2 = UpdateReq {
+            length: cow_v2.len() as _,
+            data: cow_v2.as_ptr() as _,
+            offset: 0,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let cow_v2_writing = engine.update_chunk(cow_chunk_id, &mut cow_req2).unwrap();
+        assert_ne!(cow_v2_writing.meta().pos, cow_c1.meta().pos);
+
+        let cow_moved = engine.move_chunk(cow_chunk_id).unwrap();
+        assert!(cow_moved.is_some());
+
+        // Case 3: normal commit after move_chunk must still clear writing_chunk_key.
+        let committed_id = b"chunk03";
+        let c3_v1 = b"commit-after-move-v1";
+        let mut c3_req1 = UpdateReq {
+            length: c3_v1.len() as _,
+            data: c3_v1.as_ptr() as _,
+            without_checksum: true,
+            ..Default::default()
+        };
+        engine.update(committed_id, &mut c3_req1).unwrap();
+        let c3_v2 = b"commit-after-move-v2!";
+        let mut c3_req2 = UpdateReq {
+            length: c3_v2.len() as _,
+            data: c3_v2.as_ptr() as _,
+            offset: 0,
+            without_checksum: true,
+            ..Default::default()
+        };
+        let c3_writing = engine.update_chunk(committed_id, &mut c3_req2).unwrap();
+        assert!(engine.move_chunk(committed_id).unwrap().is_some());
+        engine.commit_chunk(c3_writing, true).unwrap();
+
+        // Simulate crash before chunk01/chunk02 v2 commits locally, then reopen and recover.
+        drop(v2_writing);
+        drop(cow_v2_writing);
+        drop(engine);
+
+        let reopen_cfg = EngineConfig {
+            path: dir.path().into(),
+            create: false,
+            ..Default::default()
+        };
+        let engine = Engine::open(&reopen_cfg).unwrap();
+        let uncommitted = engine.query_uncommitted_chunks(&[]).unwrap();
+        assert_eq!(
+            uncommitted.len(),
+            2,
+            "pending v2 journals were erased by move_chunk!"
+        );
+
+        engine.handle_uncommitted_chunks(&[], 2).unwrap();
+
+        let recovered1 = engine.get(chunk_id).unwrap().unwrap();
+        assert_eq!(recovered1.meta().len as usize, expected_v2_payload.len());
+        let mut buf1 = vec![0u8; expected_v2_payload.len()];
+        recovered1.pread(&mut buf1, 0).unwrap();
+        assert_eq!(buf1, expected_v2_payload);
+        assert_eq!(recovered1.meta().checksum, crc32c::crc32c(&buf1));
+
+        let recovered2 = engine.get(cow_chunk_id).unwrap().unwrap();
+        assert_eq!(recovered2.meta().len as usize, cow_v2.len());
+        let mut buf2 = vec![0u8; cow_v2.len()];
+        recovered2.pread(&mut buf2, 0).unwrap();
+        assert_eq!(buf2, cow_v2);
+        assert_eq!(recovered2.meta().checksum, crc32c::crc32c(&buf2));
+
+        let recovered3 = engine.get(committed_id).unwrap().unwrap();
+        let mut buf3 = vec![0u8; c3_v2.len()];
+        recovered3.pread(&mut buf3, 0).unwrap();
+        assert_eq!(buf3, c3_v2);
+
+        // Second reopen verifies RocksDB metadata & group bitmaps remain fully consistent.
+        drop(recovered1);
+        drop(recovered2);
+        drop(recovered3);
+        drop(engine);
+
+        let engine = Engine::open(&reopen_cfg).unwrap();
+        assert!(engine.query_uncommitted_chunks(&[]).unwrap().is_empty());
+        assert_eq!(
+            engine.get(chunk_id).unwrap().unwrap().meta().len as usize,
+            expected_v2_payload.len()
+        );
+        assert_eq!(
+            engine.get(cow_chunk_id).unwrap().unwrap().meta().len as usize,
+            cow_v2.len()
+        );
+    }
+
+    #[test]
+    fn test_syncing_shrink_allocates_target_size_and_zero_pads_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Poison the thread-local Chunk::BUFFER with bytes from an unrelated chunk.
+        let large_size = 256 * 1024usize;
+        let donor = vec![0xABu8; large_size - 17];
+        engine
+            .write(b"donor", &donor, 0, crc32c::crc32c(&donor))
+            .unwrap();
+
+        let big_payload = vec![0x55u8; large_size];
+        let big_crc = crc32c::crc32c(&big_payload);
+        let old_small = engine.write(b"sync-shrink-small", &big_payload, 0, big_crc).unwrap();
+        let old_empty = engine.write(b"sync-shrink-empty", &big_payload, 0, big_crc).unwrap();
+        assert_eq!(old_small.capacity(), large_size as u32);
+        assert_eq!(old_empty.capacity(), large_size as u32);
+        let used_before = engine.meta_store.query_used_size(&[]).unwrap();
+
+        // Syncing replacement with a small unaligned payload must allocate the
+        // target size class (64 KiB, not 256 KiB) and zero-pad the aligned tail.
+        let tiny = b"tiny";
+        let mut req = UpdateReq {
+            is_syncing: true,
+            update_ver: 5,
+            offset: 0,
+            length: tiny.len() as _,
+            data: tiny.as_ptr() as _,
+            checksum: crc32c::crc32c(tiny),
+            ..Default::default()
+        };
+        let synced_small = engine.update(b"sync-shrink-small", &mut req).unwrap();
+        assert_eq!(synced_small.capacity(), u32::from(CHUNK_SIZE_SMALL));
+        assert_eq!(synced_small.meta().len as usize, tiny.len());
+        assert_eq!(synced_small.meta().checksum, crc32c::crc32c(tiny));
+        let mut aligned = create_aligned_buf(ALIGN_SIZE);
+        aligned.fill(0xEE);
+        synced_small.pread(&mut aligned, 0).unwrap();
+        assert_eq!(&aligned[..tiny.len()], tiny);
+        assert!(
+            aligned[tiny.len()..].iter().all(|&b| b == 0),
+            "syncing write leaked stale thread-local buffer bytes into aligned tail"
+        );
+
+        // Syncing replacement with an empty payload must allocate 64 KiB and
+        // must not flush stale buffer bytes to disk.
+        engine.metrics.pwrite_times.swap(0, Ordering::AcqRel);
+        let mut empty_req = UpdateReq {
+            is_syncing: true,
+            update_ver: 5,
+            offset: 0,
+            length: 0,
+            checksum: 0,
+            ..Default::default()
+        };
+        let synced_empty = engine.update(b"sync-shrink-empty", &mut empty_req).unwrap();
+        assert_eq!(synced_empty.capacity(), u32::from(CHUNK_SIZE_SMALL));
+        assert_eq!(synced_empty.meta().len, 0);
+        assert_eq!(synced_empty.meta().checksum, 0);
+        assert_eq!(
+            engine.metrics.pwrite_times.load(Ordering::Acquire),
+            0,
+            "zero-length syncing write should not issue disk pwrite"
+        );
+
+        let expected_reclaimed = 2 * (large_size as u64 - u64::from(CHUNK_SIZE_SMALL));
+        assert_eq!(
+            engine.meta_store.query_used_size(&[]).unwrap(),
+            used_before - expected_reclaimed
+        );
+
+        // Disabling new group allocation must not fail a syncing shrink from an
+        // unallocated/full larger size class when a 64 KiB slot is available.
+        let huge = vec![0x77u8; usize::from(CHUNK_SIZE_NORMAL)];
+        let old_huge = engine
+            .write(b"sync-shrink-no-space", &huge, 0, crc32c::crc32c(&huge))
+            .unwrap();
+        assert_eq!(old_huge.capacity(), u32::from(CHUNK_SIZE_NORMAL));
+        // Exhaust remaining slots in the 512 KiB group so allocating another
+        // 512 KiB chunk would fail once allow_to_allocate is false.
+        let mut fillers = Vec::new();
+        for _ in 0..(GroupState::TOTAL_BITS - 1) {
+            fillers.push(
+                engine
+                    .allocators
+                    .allocate(CHUNK_SIZE_NORMAL, true)
+                    .unwrap(),
+            );
+        }
+        engine.set_allow_to_allocate(false);
+
+        let ok_data = b"ok";
+        let mut shrink_req = UpdateReq {
+            is_syncing: true,
+            update_ver: 9,
+            offset: 0,
+            length: ok_data.len() as _,
+            data: ok_data.as_ptr() as _,
+            checksum: crc32c::crc32c(ok_data),
+            ..Default::default()
+        };
+        let synced_ok = engine
+            .update(b"sync-shrink-no-space", &mut shrink_req)
+            .unwrap();
+        assert_eq!(synced_ok.capacity(), u32::from(CHUNK_SIZE_SMALL));
+        assert_chunk_data(&synced_ok, ok_data);
+        drop(fillers);
+    }
+
+    #[test]
+    fn test_unaligned_writes_zero_pad_aligned_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&EngineConfig {
+            path: dir.path().into(),
+            create: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Populate thread-local Chunk::BUFFER with non-zero bytes from another chunk.
+        let donor = vec![0xCDu8; 8190];
+        engine
+            .write(b"donor", &donor, 0, crc32c::crc32c(&donor))
+            .unwrap();
+
+        let assert_aligned_tail_zero = |chunk: &Chunk, expected: &[u8]| {
+            assert_chunk_data(chunk, expected);
+            let aligned_len = expected.len().next_multiple_of(ALIGN_SIZE.into());
+            let mut buf = create_aligned_buf(Size::from(aligned_len));
+            buf.fill(0xEE);
+            chunk.pread(&mut buf[..aligned_len], 0).unwrap();
+            assert_eq!(&buf[..expected.len()], expected);
+            assert!(
+                buf[expected.len()..aligned_len].iter().all(|&b| b == 0),
+                "stale thread-local buffer bytes leaked into aligned tail"
+            );
+        };
+
+        // 1. Fresh chunk (safe_write indirect append).
+        let c1 = engine
+            .write(b"tail", b"abc", 0, crc32c::crc32c(b"abc"))
+            .unwrap();
+        assert_aligned_tail_zero(&c1, b"abc");
+
+        // Re-poison Chunk::BUFFER before each path.
+        engine
+            .write(b"donor2", &donor, 0, crc32c::crc32c(&donor))
+            .unwrap();
+
+        // 2. In-place indirect append (safe_write).
+        let c2 = engine
+            .write(b"tail", b"def", 3, crc32c::crc32c(b"def"))
+            .unwrap();
+        assert_aligned_tail_zero(&c2, b"abcdef");
+
+        engine
+            .write(b"donor3", &donor, 0, crc32c::crc32c(&donor))
+            .unwrap();
+
+        // 3. Full overwrite via copy_on_write (skip_read = true).
+        let full = b"0123456789";
+        let c3 = engine
+            .write(b"tail", full, 0, crc32c::crc32c(full))
+            .unwrap();
+        assert_aligned_tail_zero(&c3, full);
+
+        engine
+            .write(b"donor4", &donor, 0, crc32c::crc32c(&donor))
+            .unwrap();
+
+        // 4. Partial overwrite extending chunk via copy_on_write (skip_read = false).
+        let ext = b"XXXXXXXXXX";
+        let c4 = engine
+            .write(b"tail", ext, 4, crc32c::crc32c(ext))
+            .unwrap();
+        assert_aligned_tail_zero(&c4, b"0123XXXXXXXXXX");
     }
 }

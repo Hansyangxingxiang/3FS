@@ -67,10 +67,11 @@ impl Chunk {
         let mut new_chunk = self.allocator.allocate(true)?;
 
         // 2. copy meta.
+        // Relocation must keep the client-visible metadata (etag, versions,
+        // timestamps); only the physical position changes.
         new_chunk.meta = ChunkMeta {
             pos: new_chunk.meta.pos,
-            etag: Default::default(),
-            ..self.meta
+            ..self.meta.clone()
         };
 
         // 3. copy data.
@@ -92,12 +93,24 @@ impl Chunk {
         offset: u32,
         checksum: u32,
         is_syncing: bool,
+        truncate: bool,
         allow_to_allocate: bool,
         allocators: &Allocators,
         metrics: &Metrics,
     ) -> Result<Chunk> {
         // 1. allocate new chunk.
-        let new_len = std::cmp::max(self.meta.len, offset + data.len() as u32);
+        let is_shrinking = !is_syncing && truncate && data.is_empty() && offset < self.meta.len;
+        let new_len = if is_syncing {
+            offset + data.len() as u32
+        } else if is_shrinking {
+            // Keep reporting shrinking truncates through the existing counter.
+            metrics
+                .safe_write_truncate_shorten
+                .fetch_add(1, Ordering::AcqRel);
+            offset
+        } else {
+            std::cmp::max(self.meta.len, offset + data.len() as u32)
+        };
         let begin = std::time::Instant::now();
         let mut new_chunk = allocators.allocate(Size::from(new_len), allow_to_allocate)?;
         let begin2 = std::time::Instant::now();
@@ -109,11 +122,14 @@ impl Chunk {
         metrics.copy_on_write_times.fetch_add(1, Ordering::AcqRel);
 
         // 2. write data.
-        let skip_read = is_syncing || (offset == 0 && data.len() >= self.meta.len as usize);
+        let skip_read =
+            !is_shrinking && (is_syncing || (offset == 0 && data.len() >= self.meta.len as usize));
         let checksum = Self::BUFFER.with(|v| {
             let mut vec = v.borrow_mut();
-            if !skip_read {
-                // aligned read.
+            if !skip_read && new_len != 0 {
+                // Read the whole old chunk before merging or truncating it. Even a
+                // shrinking truncate only keeps a prefix, but the stored checksum
+                // covers the full chunk, so verification needs every byte.
                 let len = self.meta.len.next_multiple_of(ALIGN_SIZE.into());
                 let begin = std::time::Instant::now();
                 self.pread(&mut vec[..len as usize], 0)?;
@@ -127,27 +143,45 @@ impl Chunk {
                 metrics
                     .copy_on_write_read_latency
                     .fetch_add(latency, Ordering::AcqRel);
+
+                // Verify old chunk data integrity before merging. Otherwise a
+                // pre-existing on-disk corruption would be silently baked into
+                // the replacement chunk with a freshly computed checksum.
+                let old_crc32c = crc32c::crc32c(&vec[..self.meta.len as usize]);
+                if old_crc32c != self.meta.checksum {
+                    return Err(Error::ChecksumMismatch(format!(
+                        "copy_on_write: old chunk checksum mismatch: calculated={:08X}, stored={:08X}",
+                        old_crc32c, self.meta.checksum
+                    )));
+                }
             }
 
             // aligned write.
-            if skip_read && is_aligned_io(data, offset) {
-                let begin = std::time::Instant::now();
-                new_chunk.pwrite(data, offset)?;
-                let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
-                metrics.pwrite_times.fetch_add(1, Ordering::AcqRel);
-                metrics.pwrite_latency.fetch_add(latency, Ordering::AcqRel);
-            } else {
-                if self.meta.len < offset {
-                    vec[self.meta.len as usize..offset as usize].fill(0);
+            if new_len != 0 {
+                if skip_read && is_aligned_io(data, offset) {
+                    let begin = std::time::Instant::now();
+                    new_chunk.pwrite(data, offset)?;
+                    let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
+                    metrics.pwrite_times.fetch_add(1, Ordering::AcqRel);
+                    metrics.pwrite_latency.fetch_add(latency, Ordering::AcqRel);
+                } else {
+                    let len = new_len.next_multiple_of(ALIGN_SIZE.into());
+                    if !is_shrinking {
+                        if !is_syncing && self.meta.len < offset {
+                            vec[self.meta.len as usize..offset as usize].fill(0);
+                        }
+                        vec[offset as usize..][..data.len()].copy_from_slice(data);
+                    }
+                    // Zero the aligned tail so stale thread-local buffer bytes from
+                    // unrelated chunks are never flushed onto disk.
+                    vec[new_len as usize..len as usize].fill(0);
+                    let begin = std::time::Instant::now();
+                    new_chunk.pwrite(&vec[..len as usize], 0)?;
+                    let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
+                    metrics.pwrite_times.fetch_add(1, Ordering::AcqRel);
+                    metrics.pwrite_latency.fetch_add(latency, Ordering::AcqRel);
                 }
-                vec[offset as usize..][..data.len()].copy_from_slice(data);
-                let len = new_len.next_multiple_of(ALIGN_SIZE.into());
-                let begin = std::time::Instant::now();
-                new_chunk.pwrite(&vec[..len as usize], 0)?;
-                let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
-                metrics.pwrite_times.fetch_add(1, Ordering::AcqRel);
-                metrics.pwrite_latency.fetch_add(latency, Ordering::AcqRel);
-            };
+            }
 
             Result::Ok(if skip_read {
                 metrics.checksum_reuse.fetch_add(1, Ordering::AcqRel);
@@ -163,11 +197,7 @@ impl Chunk {
             .fetch_add(latency, Ordering::AcqRel);
 
         // 3. copy meta.
-        new_chunk.meta.len = if is_syncing {
-            offset + data.len() as u32
-        } else {
-            new_len
-        };
+        new_chunk.meta.len = new_len;
         new_chunk.meta.checksum = checksum;
 
         Ok(new_chunk)
@@ -182,19 +212,9 @@ impl Chunk {
         metrics: &Metrics,
     ) -> Result<()> {
         if truncate && offset < self.meta.len {
-            metrics
-                .safe_write_truncate_shorten
-                .fetch_add(1, Ordering::AcqRel);
-            metrics.checksum_recalculate.fetch_add(1, Ordering::AcqRel);
-            return Self::BUFFER.with(|v| {
-                // aligned read.
-                let mut vec = v.borrow_mut();
-                let len = offset.next_multiple_of(ALIGN_SIZE.into());
-                self.pread(&mut vec[..len as usize], 0)?;
-                self.meta.len = offset;
-                self.meta.checksum = crc32c::crc32c(&vec[..offset as usize]);
-                Result::Ok(())
-            });
+            return Err(Error::InvalidArg(
+                "shrinking truncate requires copy-on-write".into(),
+            ));
         }
 
         if is_aligned_len(self.meta.len)
@@ -255,11 +275,12 @@ impl Chunk {
                 }
                 vec[offset as usize..][..data.len()].copy_from_slice(data);
                 let new_len = offset as usize + data.len();
+                let aligned_end = new_len.next_multiple_of(ALIGN_SIZE.into());
+                // Zero the aligned tail so stale thread-local buffer bytes from
+                // unrelated chunks are never flushed onto disk.
+                vec[new_len..aligned_end].fill(0);
                 let begin = std::time::Instant::now();
-                self.pwrite(
-                    &vec[start as usize..new_len.next_multiple_of(ALIGN_SIZE.into())],
-                    start,
-                )?;
+                self.pwrite(&vec[start as usize..aligned_end], start)?;
                 let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
                 metrics.pwrite_times.fetch_add(1, Ordering::AcqRel);
                 metrics.pwrite_latency.fetch_add(latency, Ordering::AcqRel);
